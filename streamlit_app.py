@@ -2,6 +2,7 @@ import requests
 import numpy as np
 import pandas as pd
 import streamlit as st
+import plotly.graph_objects as go
 
 st.set_page_config(page_title="Crypto Risk Dashboard", page_icon="₿", layout="wide")
 st.title("₿ Crypto Intelligence")
@@ -121,6 +122,48 @@ for card, (asset, symbol) in zip(cards, SYMBOLS.items()):
         card.metric(asset, "Dados indisponíveis")
 
 st.divider()
+st.subheader("Velocímetros de risco por ativo")
+st.caption("Cada velocímetro mostra o índice técnico de risco atual, de 0 a 100.")
+
+risk_results = {}
+for asset_name, asset_symbol in SYMBOLS.items():
+    try:
+        asset_data = add_indicators(get_klines(asset_symbol, timeframe))
+        risk_results[asset_name] = float(asset_data.iloc[-1]["RISK_SCORE"])
+    except Exception as error:
+        risk_results[asset_name] = None
+        st.caption(f"{asset_name}: não foi possível calcular o índice neste momento.")
+
+gauge_cols = st.columns(4)
+for gauge_col, (asset_name, risk_value) in zip(gauge_cols, risk_results.items()):
+    with gauge_col:
+        if risk_value is None:
+            st.metric(asset_name, "Indisponível")
+        else:
+            gauge_color = "#2EAD67" if risk_value < 25 else ("#D9B333" if risk_value < 50 else ("#E58A2B" if risk_value < 75 else "#D94A4A"))
+            gauge = go.Figure(go.Indicator(
+                mode="gauge+number",
+                value=risk_value,
+                number={"suffix": "/100", "font": {"size": 27}},
+                title={"text": asset_name, "font": {"size": 17}},
+                gauge={
+                    "axis": {"range": [0, 100], "tickwidth": 1, "tickfont": {"size": 10}},
+                    "bar": {"color": gauge_color, "thickness": 0.28},
+                    "bgcolor": "rgba(0,0,0,0)",
+                    "borderwidth": 0,
+                    "steps": [
+                        {"range": [0, 25], "color": "rgba(46,173,103,0.20)"},
+                        {"range": [25, 50], "color": "rgba(217,179,51,0.20)"},
+                        {"range": [50, 75], "color": "rgba(229,138,43,0.20)"},
+                        {"range": [75, 100], "color": "rgba(217,74,74,0.20)"}
+                    ],
+                    "threshold": {"line": {"color": gauge_color, "width": 4}, "thickness": 0.8, "value": risk_value}
+                }
+            ))
+            gauge.update_layout(height=190, margin=dict(l=12, r=12, t=38, b=8), paper_bgcolor="rgba(0,0,0,0)")
+            st.plotly_chart(gauge, use_container_width=True, config={"displayModeBar": False})
+            st.caption(risk_label(risk_value)[0])
+
 asset = st.selectbox("Ativo para análise", list(SYMBOLS.keys()))
 symbol = SYMBOLS[asset]
 
