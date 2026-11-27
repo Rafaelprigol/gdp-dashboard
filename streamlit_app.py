@@ -10,7 +10,7 @@ st.caption("Painel de análise Spot • BTC, SOL, AAVE e NEAR")
 st.info("Ferramenta de análise educacional. Não executa ordens nem prevê preços com certeza.")
 
 SYMBOLS = {"BTC": "BTCUSDT", "SOL": "SOLUSDT", "AAVE": "AAVEUSDT", "NEAR": "NEARUSDT"}
-BASE = https://data-api.binance.vision/api/v3/klines
+BASE = "https://data-api.binance.vision/api/v3/klines"
 
 @st.cache_data(ttl=300)
 def get_price(symbol):
