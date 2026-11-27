@@ -1,104 +1,192 @@
-import os
-from datetime import datetime, timezone
 import requests
+import numpy as np
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title="Crypto Intelligence", page_icon="₿", layout="wide")
+st.set_page_config(page_title="Crypto Risk Dashboard", page_icon="₿", layout="wide")
 st.title("₿ Crypto Intelligence")
-st.caption("Painel de análise Spot • BTC, SOL, AAVE e NEAR")
-st.info("Ferramenta de análise educacional. Não executa ordens nem prevê preços com certeza.")
+st.caption("Spot • BTC, SOL, AAVE e NEAR • Índice técnico de risco 0–100")
+st.info("Painel de análise, não executa ordens. O índice é experimental e não prevê preços.")
 
 SYMBOLS = {"BTC": "BTCUSDT", "SOL": "SOLUSDT", "AAVE": "AAVEUSDT", "NEAR": "NEARUSDT"}
+# Endpoint público alternativo da Binance para dados de mercado
 BASE = "https://data-api.binance.vision"
 
 @st.cache_data(ttl=300)
 def get_price(symbol):
-    r=requests.get(f"{BASE}/api/v3/ticker/price", params={"symbol":symbol}, timeout=15)
-    r.raise_for_status()
-    return float(r.json()["price"])
+    response = requests.get(f"{BASE}/api/v3/ticker/price", params={"symbol": symbol}, timeout=15)
+    response.raise_for_status()
+    return float(response.json()["price"])
 
 @st.cache_data(ttl=300)
 def get_klines(symbol, interval="4h", limit=250):
-    r=requests.get(f"{BASE}/api/v3/klines", params={"symbol":symbol,"interval":interval,"limit":limit}, timeout=20)
-    r.raise_for_status()
-    cols=["time","open","high","low","close","volume","close_time","quote_volume","trades","taker_buy_base","taker_buy_quote","ignore"]
-    df=pd.DataFrame(r.json(), columns=cols)
-    for c in ["open","high","low","close","volume"]:
-        df[c]=pd.to_numeric(df[c], errors="coerce")
-    df["time"]=pd.to_datetime(df["time"], unit="ms", utc=True)
-    return df
+    response = requests.get(
+        f"{BASE}/api/v3/klines",
+        params={"symbol": symbol, "interval": interval, "limit": limit},
+        timeout=20,
+    )
+    response.raise_for_status()
+    cols = ["time", "open", "high", "low", "close", "volume", "close_time",
+            "quote_volume", "trades", "taker_buy_base", "taker_buy_quote", "ignore"]
+    df = pd.DataFrame(response.json(), columns=cols)
+    for column in ["open", "high", "low", "close", "volume"]:
+        df[column] = pd.to_numeric(df[column], errors="coerce")
+    df["time"] = pd.to_datetime(df["time"], unit="ms", utc=True)
+    return df.dropna(subset=["close", "high", "low", "volume"]).reset_index(drop=True)
 
 def add_indicators(df):
-    d=df.copy()
-    d["EMA50"]=d.close.ewm(span=50, adjust=False).mean()
-    d["EMA200"]=d.close.ewm(span=200, adjust=False).mean()
-    delta=d.close.diff()
-    gain=delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
-    loss=(-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
-    rs=gain/loss.replace(0, pd.NA)
-    d["RSI14"]=100-(100/(1+rs))
-    d["VOL20"]=d.volume.rolling(20).mean()
-    tr=pd.concat([(d.high-d.low),(d.high-d.close.shift()).abs(),(d.low-d.close.shift()).abs()],axis=1).max(axis=1)
-    d["ATR14"]=tr.rolling(14).mean()
+    d = df.copy()
+    d["EMA50"] = d["close"].ewm(span=50, adjust=False).mean()
+    d["EMA200"] = d["close"].ewm(span=200, adjust=False).mean()
+
+    delta = d["close"].diff()
+    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
+    rs = gain / loss.replace(0, np.nan)
+    d["RSI14"] = 100 - (100 / (1 + rs))
+    d["RSI14"] = d["RSI14"].fillna(50)
+
+    d["VOL20"] = d["volume"].rolling(20, min_periods=1).mean()
+    true_range = pd.concat([
+        d["high"] - d["low"],
+        (d["high"] - d["close"].shift()).abs(),
+        (d["low"] - d["close"].shift()).abs()
+    ], axis=1).max(axis=1)
+    d["ATR14"] = true_range.rolling(14, min_periods=1).mean()
+    d["ATR_PCT"] = (d["ATR14"] / d["close"].replace(0, np.nan) * 100).fillna(0)
+    d["MAX90"] = d["close"].rolling(90, min_periods=1).max()
+    d["DRAWDOWN_PCT"] = ((d["MAX90"] - d["close"]) / d["MAX90"].replace(0, np.nan) * 100).clip(lower=0).fillna(0)
+    d["EMA50_DISTANCE_PCT"] = ((d["close"] / d["EMA50"].replace(0, np.nan) - 1).abs() * 100).fillna(0)
+
+    # Componente de volatilidade: percentil da volatilidade recente no histórico disponível.
+    def rolling_percentile(values):
+        current = values[-1]
+        return float(np.mean(values <= current) * 100)
+
+    d["RISK_VOL"] = d["ATR_PCT"].rolling(100, min_periods=20).apply(rolling_percentile, raw=True)
+    d["RISK_VOL"] = d["RISK_VOL"].fillna(50).clip(0, 100)
+
+    # Componentes adicionais, cada um convertido para escala 0–100.
+    d["RISK_RSI"] = ((d["RSI14"] - 50).abs() * 2).clip(0, 100)
+    d["RISK_EMA50"] = (d["EMA50_DISTANCE_PCT"] / 10 * 100).clip(0, 100)
+    d["RISK_EMA200"] = np.where(d["close"] < d["EMA200"], 100, 20)
+    d["RISK_DRAWDOWN"] = (d["DRAWDOWN_PCT"] / 30 * 100).clip(0, 100)
+
+    # Pesos do índice: volatilidade 30%, RSI 15%, afastamento EMA50 15%,
+    # posição abaixo da EMA200 15%, drawdown 25%.
+    d["RISK_SCORE"] = (
+        d["RISK_VOL"] * 0.30
+        + d["RISK_RSI"] * 0.15
+        + d["RISK_EMA50"] * 0.15
+        + d["RISK_EMA200"] * 0.15
+        + d["RISK_DRAWDOWN"] * 0.25
+    ).clip(0, 100)
     return d
 
-def trend_signal(d):
-    last=d.iloc[-1]
-    points=0
-    points += 1 if last.close>last.EMA200 else -1
-    points += 1 if last.EMA50>last.EMA200 else -1
-    points += 1 if last.RSI14>52 else (-1 if last.RSI14<48 else 0)
-    points += 1 if last.volume>last.VOL20 else 0
-    if points>=3: return "CENÁRIO COMPRADOR", "success", points
-    if points<=-2: return "CENÁRIO VENDEDOR", "error", points
+def risk_label(score):
+    if score < 25:
+        return "Risco baixo", "success"
+    if score < 50:
+        return "Risco moderado", "info"
+    if score < 75:
+        return "Risco elevado", "warning"
+    return "Risco muito elevado", "error"
+
+def trend_signal(data):
+    last = data.iloc[-1]
+    points = 0
+    points += 1 if last["close"] > last["EMA200"] else -1
+    points += 1 if last["EMA50"] > last["EMA200"] else -1
+    points += 1 if last["RSI14"] > 52 else (-1 if last["RSI14"] < 48 else 0)
+    points += 1 if last["volume"] > last["VOL20"] else 0
+    if points >= 3:
+        return "CENÁRIO COMPRADOR", "success", points
+    if points <= -2:
+        return "CENÁRIO VENDEDOR", "error", points
     return "NEUTRO / AGUARDAR", "warning", points
 
 with st.sidebar:
     st.header("Configuração")
-    timeframe=st.selectbox("Período principal", ["4h","1d"], index=0)
-    st.caption("Dados de mercado públicos da Binance. Preços podem diferir da cotação executada no Nubank.")
+    timeframe = st.selectbox("Período principal", ["4h", "1d"], index=0)
+    st.caption("Dados públicos de mercado da Binance. A cotação pode diferir da execução no Nubank.")
     st.button("Atualizar dados", on_click=st.cache_data.clear)
 
-cards=st.columns(4)
-for card,(asset,symbol) in zip(cards,SYMBOLS.items()):
+# Visão geral de preço
+cards = st.columns(4)
+for card, (asset, symbol) in zip(cards, SYMBOLS.items()):
     try:
-        price=get_price(symbol)
-        card.metric(asset, f"${price:,.4f}" if price<10 else f"${price:,.2f}")
+        price = get_price(symbol)
+        card.metric(asset, f"${price:,.4f}" if price < 10 else f"${price:,.2f}")
     except Exception:
         card.metric(asset, "Dados indisponíveis")
 
 st.divider()
-asset=st.selectbox("Ativo para análise", list(SYMBOLS.keys()))
-symbol=SYMBOLS[asset]
+asset = st.selectbox("Ativo para análise", list(SYMBOLS.keys()))
+symbol = SYMBOLS[asset]
+
 try:
-    data=add_indicators(get_klines(symbol, timeframe))
-    last=data.iloc[-1]
-    signal,color,score=trend_signal(data)
-    left,right=st.columns([2,1])
+    data = add_indicators(get_klines(symbol, timeframe))
+    last = data.iloc[-1]
+    signal, signal_color, trend_score = trend_signal(data)
+    score = float(last["RISK_SCORE"])
+    label, label_color = risk_label(score)
+
+    st.subheader(f"Índice de risco • {asset}")
+    gauge_col, details_col = st.columns([1, 2])
+    with gauge_col:
+        st.metric("Risco técnico (0–100)", f"{score:.0f}/100", label)
+        st.progress(int(round(score)))
+        st.caption("0 = menor risco técnico relativo • 100 = maior risco técnico")
+    with details_col:
+        st.markdown("**Faixas de interpretação**")
+        st.markdown("🟢 0–24 baixo　🟡 25–49 moderado")
+        st.markdown("🟠 50–74 elevado　🔴 75–100 muito elevado")
+        st.caption("Faixas e pesos são uma metodologia experimental deste painel.")
+
+    st.subheader("Histórico do índice de risco")
+    risk_chart = data.set_index("time")[["RISK_SCORE"]].tail(150).rename(columns={"RISK_SCORE": "Risco 0–100"})
+    st.line_chart(risk_chart, y="Risco 0–100")
+
+    st.subheader("Fatores que compõem o risco")
+    factors = pd.DataFrame({
+        "Fator": ["Volatilidade (ATR relativo)", "RSI afastado de 50", "Distância da EMA 50",
+                  "Preço abaixo da EMA 200", "Drawdown da máxima recente"],
+        "Contribuição (0–100)": [
+            last["RISK_VOL"], last["RISK_RSI"], last["RISK_EMA50"],
+            last["RISK_EMA200"], last["RISK_DRAWDOWN"]
+        ],
+        "Peso": ["30%", "15%", "15%", "15%", "25%"]
+    })
+    st.dataframe(factors.style.format({"Contribuição (0–100)": "{:.1f}"}), use_container_width=True, hide_index=True)
+
+    st.divider()
+    left, right = st.columns([2, 1])
     with left:
-        st.subheader(f"{asset} • {timeframe}")
-        chart=data.set_index("time")[["close","EMA50","EMA200"]].tail(150)
-        st.line_chart(chart)
+        st.subheader(f"Preço e médias • {asset} • {timeframe}")
+        price_chart = data.set_index("time")[["close", "EMA50", "EMA200"]].tail(150)
+        st.line_chart(price_chart)
         st.subheader("Volume")
         st.bar_chart(data.set_index("time")[["volume"]].tail(80))
     with right:
-        st.subheader("Leitura do mercado")
-        getattr(st, color)(signal)
-        st.metric("RSI (14)", f"{last.RSI14:.1f}")
-        st.metric("EMA 50", f"${last.EMA50:,.4f}")
-        st.metric("EMA 200", f"${last.EMA200:,.4f}")
-        st.metric("ATR (14)", f"${last.ATR14:,.4f}")
-        st.metric("Volume vs média 20", "Acima" if last.volume>last.VOL20 else "Abaixo")
-        st.caption(f"Pontuação interna: {score} • candle atual pode ainda estar em formação.")
+        st.subheader("Leitura técnica")
+        getattr(st, signal_color)(signal)
+        st.metric("RSI (14)", f"{last['RSI14']:.1f}")
+        st.metric("EMA 50", f"${last['EMA50']:,.4f}")
+        st.metric("EMA 200", f"${last['EMA200']:,.4f}")
+        st.metric("ATR (14)", f"${last['ATR14']:,.4f}")
+        st.metric("Volume vs média 20", "Acima" if last["volume"] > last["VOL20"] else "Abaixo")
+        st.caption(f"Pontuação de tendência: {trend_score} • Candle atual pode estar em formação.")
+
     st.subheader("Últimos candles")
-    st.dataframe(data[["time","open","high","low","close","volume","RSI14"]].tail(10), use_container_width=True, hide_index=True)
-except Exception as e:
-    st.error(f"Não foi possível obter dados agora: {e}")
+    st.dataframe(data[["time", "open", "high", "low", "close", "volume", "RSI14", "RISK_SCORE"]].tail(10),
+                 use_container_width=True, hide_index=True)
+
+except Exception as error:
+    st.error(f"Não foi possível obter dados agora: {error}")
 
 st.divider()
 st.subheader("Monitoramento de baleias")
-st.warning("O monitoramento on-chain ainda não está conectado nesta versão inicial. Grandes transferências não comprovam compra ou venda. Vamos habilitar fontes de blockchain e alertas após publicar o painel.")
-st.markdown("**Próxima etapa:** integrar uma fonte on-chain/API com chave guardada em `Streamlit Secrets`, sem publicar credenciais no repositório.")
+st.warning("O monitoramento on-chain ainda não está conectado. Grandes transferências não comprovam compra ou venda.")
+st.caption("Próxima etapa: integrar uma fonte on-chain e alertas. Nunca publique chaves ou credenciais no repositório.")
 
-st.caption("Atualização de dados sob demanda; cache de 5 minutos. Este painel não é recomendação financeira.")
+st.caption("Dados sob demanda com cache de 5 minutos. Índice de risco experimental; não é recomendação financeira.")
