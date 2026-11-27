@@ -1,151 +1,104 @@
-import streamlit as st
+import os
+from datetime import datetime, timezone
+import requests
 import pandas as pd
-import math
-from pathlib import Path
+import streamlit as st
 
-# Set the title and favicon that appear in the Browser's tab bar.
-st.set_page_config(
-    page_title='GDP dashboard',
-    page_icon=':earth_americas:', # This is an emoji shortcode. Could be a URL too.
-)
+st.set_page_config(page_title="Crypto Intelligence", page_icon="₿", layout="wide")
+st.title("₿ Crypto Intelligence")
+st.caption("Painel de análise Spot • BTC, SOL, AAVE e NEAR")
+st.info("Ferramenta de análise educacional. Não executa ordens nem prevê preços com certeza.")
 
-# -----------------------------------------------------------------------------
-# Declare some useful functions.
+SYMBOLS = {"BTC": "BTCUSDT", "SOL": "SOLUSDT", "AAVE": "AAVEUSDT", "NEAR": "NEARUSDT"}
+BASE = "https://api.binance.com"
 
-@st.cache_data
-def get_gdp_data():
-    """Grab GDP data from a CSV file.
+@st.cache_data(ttl=300)
+def get_price(symbol):
+    r=requests.get(f"{BASE}/api/v3/ticker/price", params={"symbol":symbol}, timeout=15)
+    r.raise_for_status()
+    return float(r.json()["price"])
 
-    This uses caching to avoid having to read the file every time. If we were
-    reading from an HTTP endpoint instead of a file, it's a good idea to set
-    a maximum age to the cache with the TTL argument: @st.cache_data(ttl='1d')
-    """
+@st.cache_data(ttl=300)
+def get_klines(symbol, interval="4h", limit=250):
+    r=requests.get(f"{BASE}/api/v3/klines", params={"symbol":symbol,"interval":interval,"limit":limit}, timeout=20)
+    r.raise_for_status()
+    cols=["time","open","high","low","close","volume","close_time","quote_volume","trades","taker_buy_base","taker_buy_quote","ignore"]
+    df=pd.DataFrame(r.json(), columns=cols)
+    for c in ["open","high","low","close","volume"]:
+        df[c]=pd.to_numeric(df[c], errors="coerce")
+    df["time"]=pd.to_datetime(df["time"], unit="ms", utc=True)
+    return df
 
-    # Instead of a CSV on disk, you could read from an HTTP endpoint here too.
-    DATA_FILENAME = Path(__file__).parent/'data/gdp_data.csv'
-    raw_gdp_df = pd.read_csv(DATA_FILENAME)
+def add_indicators(df):
+    d=df.copy()
+    d["EMA50"]=d.close.ewm(span=50, adjust=False).mean()
+    d["EMA200"]=d.close.ewm(span=200, adjust=False).mean()
+    delta=d.close.diff()
+    gain=delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
+    loss=(-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
+    rs=gain/loss.replace(0, pd.NA)
+    d["RSI14"]=100-(100/(1+rs))
+    d["VOL20"]=d.volume.rolling(20).mean()
+    tr=pd.concat([(d.high-d.low),(d.high-d.close.shift()).abs(),(d.low-d.close.shift()).abs()],axis=1).max(axis=1)
+    d["ATR14"]=tr.rolling(14).mean()
+    return d
 
-    MIN_YEAR = 1960
-    MAX_YEAR = 2022
+def trend_signal(d):
+    last=d.iloc[-1]
+    points=0
+    points += 1 if last.close>last.EMA200 else -1
+    points += 1 if last.EMA50>last.EMA200 else -1
+    points += 1 if last.RSI14>52 else (-1 if last.RSI14<48 else 0)
+    points += 1 if last.volume>last.VOL20 else 0
+    if points>=3: return "CENÁRIO COMPRADOR", "success", points
+    if points<=-2: return "CENÁRIO VENDEDOR", "error", points
+    return "NEUTRO / AGUARDAR", "warning", points
 
-    # The data above has columns like:
-    # - Country Name
-    # - Country Code
-    # - [Stuff I don't care about]
-    # - GDP for 1960
-    # - GDP for 1961
-    # - GDP for 1962
-    # - ...
-    # - GDP for 2022
-    #
-    # ...but I want this instead:
-    # - Country Name
-    # - Country Code
-    # - Year
-    # - GDP
-    #
-    # So let's pivot all those year-columns into two: Year and GDP
-    gdp_df = raw_gdp_df.melt(
-        ['Country Code'],
-        [str(x) for x in range(MIN_YEAR, MAX_YEAR + 1)],
-        'Year',
-        'GDP',
-    )
+with st.sidebar:
+    st.header("Configuração")
+    timeframe=st.selectbox("Período principal", ["4h","1d"], index=0)
+    st.caption("Dados de mercado públicos da Binance. Preços podem diferir da cotação executada no Nubank.")
+    st.button("Atualizar dados", on_click=st.cache_data.clear)
 
-    # Convert years from string to integers
-    gdp_df['Year'] = pd.to_numeric(gdp_df['Year'])
+cards=st.columns(4)
+for card,(asset,symbol) in zip(cards,SYMBOLS.items()):
+    try:
+        price=get_price(symbol)
+        card.metric(asset, f"${price:,.4f}" if price<10 else f"${price:,.2f}")
+    except Exception:
+        card.metric(asset, "Dados indisponíveis")
 
-    return gdp_df
+st.divider()
+asset=st.selectbox("Ativo para análise", list(SYMBOLS.keys()))
+symbol=SYMBOLS[asset]
+try:
+    data=add_indicators(get_klines(symbol, timeframe))
+    last=data.iloc[-1]
+    signal,color,score=trend_signal(data)
+    left,right=st.columns([2,1])
+    with left:
+        st.subheader(f"{asset} • {timeframe}")
+        chart=data.set_index("time")[["close","EMA50","EMA200"]].tail(150)
+        st.line_chart(chart)
+        st.subheader("Volume")
+        st.bar_chart(data.set_index("time")[["volume"]].tail(80))
+    with right:
+        st.subheader("Leitura do mercado")
+        getattr(st, color)(signal)
+        st.metric("RSI (14)", f"{last.RSI14:.1f}")
+        st.metric("EMA 50", f"${last.EMA50:,.4f}")
+        st.metric("EMA 200", f"${last.EMA200:,.4f}")
+        st.metric("ATR (14)", f"${last.ATR14:,.4f}")
+        st.metric("Volume vs média 20", "Acima" if last.volume>last.VOL20 else "Abaixo")
+        st.caption(f"Pontuação interna: {score} • candle atual pode ainda estar em formação.")
+    st.subheader("Últimos candles")
+    st.dataframe(data[["time","open","high","low","close","volume","RSI14"]].tail(10), use_container_width=True, hide_index=True)
+except Exception as e:
+    st.error(f"Não foi possível obter dados agora: {e}")
 
-gdp_df = get_gdp_data()
+st.divider()
+st.subheader("Monitoramento de baleias")
+st.warning("O monitoramento on-chain ainda não está conectado nesta versão inicial. Grandes transferências não comprovam compra ou venda. Vamos habilitar fontes de blockchain e alertas após publicar o painel.")
+st.markdown("**Próxima etapa:** integrar uma fonte on-chain/API com chave guardada em `Streamlit Secrets`, sem publicar credenciais no repositório.")
 
-# -----------------------------------------------------------------------------
-# Draw the actual page
-
-# Set the title that appears at the top of the page.
-'''
-# :earth_americas: GDP dashboard
-
-Browse GDP data from the [World Bank Open Data](https://data.worldbank.org/) website. As you'll
-notice, the data only goes to 2022 right now, and datapoints for certain years are often missing.
-But it's otherwise a great (and did I mention _free_?) source of data.
-'''
-
-# Add some spacing
-''
-''
-
-min_value = gdp_df['Year'].min()
-max_value = gdp_df['Year'].max()
-
-from_year, to_year = st.slider(
-    'Which years are you interested in?',
-    min_value=min_value,
-    max_value=max_value,
-    value=[min_value, max_value])
-
-countries = gdp_df['Country Code'].unique()
-
-if not len(countries):
-    st.warning("Select at least one country")
-
-selected_countries = st.multiselect(
-    'Which countries would you like to view?',
-    countries,
-    ['DEU', 'FRA', 'GBR', 'BRA', 'MEX', 'JPN'])
-
-''
-''
-''
-
-# Filter the data
-filtered_gdp_df = gdp_df[
-    (gdp_df['Country Code'].isin(selected_countries))
-    & (gdp_df['Year'] <= to_year)
-    & (from_year <= gdp_df['Year'])
-]
-
-st.header('GDP over time', divider='gray')
-
-''
-
-st.line_chart(
-    filtered_gdp_df,
-    x='Year',
-    y='GDP',
-    color='Country Code',
-)
-
-''
-''
-
-
-first_year = gdp_df[gdp_df['Year'] == from_year]
-last_year = gdp_df[gdp_df['Year'] == to_year]
-
-st.header(f'GDP in {to_year}', divider='gray')
-
-''
-
-cols = st.columns(4)
-
-for i, country in enumerate(selected_countries):
-    col = cols[i % len(cols)]
-
-    with col:
-        first_gdp = first_year[first_year['Country Code'] == country]['GDP'].iat[0] / 1000000000
-        last_gdp = last_year[last_year['Country Code'] == country]['GDP'].iat[0] / 1000000000
-
-        if math.isnan(first_gdp):
-            growth = 'n/a'
-            delta_color = 'off'
-        else:
-            growth = f'{last_gdp / first_gdp:,.2f}x'
-            delta_color = 'normal'
-
-        st.metric(
-            label=f'{country} GDP',
-            value=f'{last_gdp:,.0f}B',
-            delta=growth,
-            delta_color=delta_color
-        )
+st.caption("Atualização de dados sob demanda; cache de 5 minutos. Este painel não é recomendação financeira.")
