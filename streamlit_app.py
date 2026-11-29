@@ -84,6 +84,67 @@ def add_indicators(df):
     ).clip(0, 100)
     return d
 
+@st.cache_data(ttl=900)
+def get_daily_history(symbol, limit=1000):
+    """Daily candles for the historical Drawdown Risk view (up to API limit)."""
+    response = requests.get(
+        f"{BASE}/api/v3/klines",
+        params={"symbol": symbol, "interval": "1d", "limit": limit},
+        timeout=25,
+    )
+    response.raise_for_status()
+    cols = ["time", "open", "high", "low", "close", "volume", "close_time",
+            "quote_volume", "trades", "taker_buy_base", "taker_buy_quote", "ignore"]
+    d = pd.DataFrame(response.json(), columns=cols)
+    for column in ["open", "high", "low", "close", "volume"]:
+        d[column] = pd.to_numeric(d[column], errors="coerce")
+    d["time"] = pd.to_datetime(d["time"], unit="ms", utc=True)
+    d = d.dropna(subset=["close", "high", "low"]).reset_index(drop=True)
+    return d
+
+
+def add_drawdown_risk(df):
+    """Transparent prototype: 0-100 risk of downside acceleration, not proprietary."""
+    d = df.copy()
+    close = d["close"]
+    d["DD_HIGH_365"] = close.rolling(365, min_periods=30).max()
+    d["DD_PCT_365"] = ((d["DD_HIGH_365"] - close) / d["DD_HIGH_365"] * 100).clip(0, 100)
+    d["RET_7D"] = close.pct_change(7) * 100
+    d["RET_PREV_7D"] = close.shift(7).pct_change(7) * 100
+    d["RET_30D"] = close.pct_change(30) * 100
+    d["EMA200_DAILY"] = close.ewm(span=200, adjust=False).mean()
+    d["DAILY_VOL"] = close.pct_change().rolling(30, min_periods=15).std() * np.sqrt(365) * 100
+
+    # Component scores: 0 means little current downside pressure; 100 means severe.
+    d["DD_COMPONENT"] = (d["DD_PCT_365"] / 45 * 100).clip(0, 100)
+    d["MOMENTUM_COMPONENT"] = ((-d["RET_30D"]) / 30 * 100).clip(0, 100)
+    acceleration = (d["RET_PREV_7D"] - d["RET_7D"]).clip(lower=0)
+    d["ACCEL_COMPONENT"] = (acceleration / 15 * 100).clip(0, 100)
+    # Percentile of 30-day realized volatility against recent available history.
+    def percentile_last(values):
+        return float(np.mean(values <= values[-1]) * 100)
+    d["VOL_COMPONENT"] = d["DAILY_VOL"].rolling(365, min_periods=60).apply(percentile_last, raw=True)
+    d["VOL_COMPONENT"] = d["VOL_COMPONENT"].fillna(50).clip(0, 100)
+    below_ema = ((d["EMA200_DAILY"] - close) / d["EMA200_DAILY"] * 100).clip(0, 20)
+    d["TREND_COMPONENT"] = (below_ema / 20 * 100).clip(0, 100)
+    d["DRAWDOWN_RISK"] = (
+        d["DD_COMPONENT"] * 0.25
+        + d["MOMENTUM_COMPONENT"] * 0.25
+        + d["ACCEL_COMPONENT"] * 0.20
+        + d["VOL_COMPONENT"] * 0.15
+        + d["TREND_COMPONENT"] * 0.15
+    ).clip(0, 100)
+    return d
+
+
+def drawdown_risk_label(score):
+    if score < 35:
+        return "Risco baixo", "success"
+    if score < 65:
+        return "Risco elevado", "warning"
+    return "Alto risco", "error"
+
+
 def risk_label(score):
     if score < 25:
         return "Risco baixo", "success"
@@ -219,6 +280,66 @@ try:
         st.metric("ATR (14)", f"${last['ATR14']:,.4f}")
         st.metric("Volume vs média 20", "Acima" if last["volume"] > last["VOL20"] else "Abaixo")
         st.caption(f"Pontuação de tendência: {trend_score} • Candle atual pode estar em formação.")
+
+    st.divider()
+    st.subheader(f"Drawdown Risk • {asset}")
+    st.caption("Protótipo próprio inspirado no conceito do vídeo; não é a fórmula proprietária do VantageNode. Histórico diário disponível pela API pública (até 1.000 candles).")
+    try:
+        dd_data = add_drawdown_risk(get_daily_history(symbol))
+        dd_last = dd_data.iloc[-1]
+        dd_score = float(dd_last["DRAWDOWN_RISK"])
+        dd_text, dd_color = drawdown_risk_label(dd_score)
+        risk_col, info_col = st.columns([1, 2])
+        with risk_col:
+            st.metric("Risco de aceleração da queda", f"{dd_score:.0f}/100", dd_text)
+            st.progress(int(round(dd_score)))
+        with info_col:
+            st.markdown("🟢 **0–34:** risco baixo　🟡 **35–64:** risco elevado　🔴 **65–100:** alto risco")
+            st.caption("Mede pressão técnica de queda; não prevê o preço e não é sinal automático de compra ou venda.")
+
+        fig = go.Figure()
+        # Risk bands on the primary (left) axis.
+        fig.add_hrect(y0=0, y1=35, fillcolor="rgba(46,173,103,0.10)", line_width=0, layer="below")
+        fig.add_hrect(y0=35, y1=65, fillcolor="rgba(217,179,51,0.10)", line_width=0, layer="below")
+        fig.add_hrect(y0=65, y1=100, fillcolor="rgba(217,74,74,0.10)", line_width=0, layer="below")
+        fig.add_trace(go.Scatter(
+            x=dd_data["time"], y=dd_data["close"], name="Preço (BTC/ativo)",
+            line=dict(color="rgba(150,150,160,0.55)", width=1.2), yaxis="y2"
+        ))
+        risk_series = dd_data["DRAWDOWN_RISK"]
+        for label, low, high, color in [
+            ("Risco baixo", 0, 35, "#2EAD67"),
+            ("Risco elevado", 35, 65, "#D9B333"),
+            ("Alto risco", 65, 100.01, "#D94A4A"),
+        ]:
+            mask = (risk_series >= low) & (risk_series < high)
+            fig.add_trace(go.Scatter(
+                x=dd_data["time"].where(mask), y=risk_series.where(mask),
+                name=label, mode="lines", connectgaps=False,
+                line=dict(color=color, width=2.2),
+                hovertemplate="%{x|%Y-%m-%d}<br>Risco: %{y:.1f}/100<extra>" + label + "</extra>"
+            ))
+        fig.update_layout(
+            height=420, margin=dict(l=10, r=10, t=25, b=10),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+            xaxis=dict(title="Data"),
+            yaxis=dict(title="Risco 0–100", range=[0, 100], side="left"),
+            yaxis2=dict(title="Preço", overlaying="y", side="right", showgrid=False),
+            hovermode="x unified"
+        )
+        st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": True, "displaylogo": False})
+        with st.expander("Como o protótipo calcula o risco"):
+            st.markdown("""
+            - Drawdown em relação à máxima móvel de 365 dias: **25%**
+            - Momentum negativo de 30 dias: **25%**
+            - Piora do retorno dos últimos 7 dias versus os 7 dias anteriores: **20%**
+            - Percentil da volatilidade realizada de 30 dias: **15%**
+            - Distância abaixo da EMA diária de 200 dias: **15%**
+
+            Cada componente é convertido para 0–100 e combinado por média ponderada. Os pesos e limites são escolhas iniciais para teste, não uma metodologia validada nem a fórmula exata do indicador do vídeo.
+            """)
+    except Exception as dd_error:
+        st.warning(f"Não foi possível carregar o histórico Drawdown Risk: {dd_error}")
 
     st.subheader("Últimos candles")
     st.dataframe(data[["time", "open", "high", "low", "close", "volume", "RSI14", "RISK_SCORE"]].tail(10),
